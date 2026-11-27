@@ -317,7 +317,7 @@ export async function registerUserAccount(params: {
 
   if (db) {
     const existingSnap = await db
-      .collection("users")
+      .collection(FIRESTORE_COLLECTIONS.users)
       .where("email", "==", normalizedEmail)
       .limit(1)
       .get()
@@ -427,7 +427,7 @@ export async function loginUserAccount(params: {
 
   if (db) {
     const snap = await db
-      .collection("users")
+      .collection(FIRESTORE_COLLECTIONS.users)
       .where("email", "==", normalizedEmail)
       .limit(1)
       .get()
@@ -850,7 +850,7 @@ export async function listPaymentTransactions(uid: string): Promise<PaymentTrans
   const { db } = getFirebaseAdmin()
   if (db) {
     const snap = await db
-      .collection("payment_transactions")
+      .collection(FIRESTORE_COLLECTIONS.paymentTransactions)
       .where("uid", "==", uid)
       .limit(25)
       .get()
