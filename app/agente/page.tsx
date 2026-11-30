@@ -1,15 +1,32 @@
 "use client"
 
 import { useState, useCallback, useEffect } from "react"
-import { Navigation } from "@/components/navigation"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
+import { useAuth } from "@/components/auth-provider"
 import { ModuleIngestion } from "@/components/module-ingestion"
 import { ModuleReasoning } from "@/components/module-reasoning"
 import { ModuleToon } from "@/components/module-toon"
 import { ModuleModelagem } from "@/components/module-modelagem"
+import { CreditUsageChart } from "@/components/credit-usage-chart"
+import { OrchestratorLogConsole } from "@/components/orchestrator-log-console"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Activity, Wifi, ChevronRight, ChevronLeft } from "lucide-react"
+import {
+  Activity,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  Shield,
+  Waypoints,
+  Wifi,
+} from "lucide-react"
 import type { ProcessingResult } from "@/lib/mock-data"
+import {
+  readOrchestratorStream,
+  type OrchestratorLogEntry,
+} from "@/lib/orchestrator-logs"
 
 type AgentResult = ProcessingResult & {
   source?: "llm" | "rag" | "fallback"
@@ -25,12 +42,43 @@ const STEPS = [
 ]
 
 export default function AgentePage() {
+  const router = useRouter()
+  const { user, isLoading, isAuthenticated, isAdmin } = useAuth()
   const [step, setStep] = useState(1)
   const [isProcessing, setIsProcessing] = useState(false)
   const [result, setResult] = useState<AgentResult | null>(null)
   const [lastProcessingTime, setLastProcessingTime] = useState<number | undefined>()
   const [error, setError] = useState<string | null>(null)
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null)
+  const [usageRefreshKey, setUsageRefreshKey] = useState(0)
+  const [orchestratorLogs, setOrchestratorLogs] = useState<OrchestratorLogEntry[]>([])
+  const [activePipelineLabel, setActivePipelineLabel] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!isLoading && !isAuthenticated) {
+      router.replace("/login?next=/agente")
+    }
+  }, [isLoading, isAuthenticated, router])
+
+  const pushLogEntry = useCallback((entry: OrchestratorLogEntry) => {
+    setOrchestratorLogs((prev) => {
+      const last = prev[prev.length - 1]
+      if (
+        last &&
+        last.stage === entry.stage &&
+        last.status === "running" &&
+        entry.status !== "running"
+      ) {
+        return [...prev.slice(0, -1), entry]
+      }
+      return [...prev, entry]
+    })
+  }, [])
+
+  const handleClearLogs = useCallback(() => {
+    setOrchestratorLogs([])
+    setActivePipelineLabel(null)
+  }, [])
 
   useEffect(() => {
     fetch("/api/status")
@@ -46,75 +94,188 @@ export default function AgentePage() {
       description?: string,
       datatype?: string
     ) => {
+      const startTime = Date.now()
+      const clientRunId = `run-${startTime}`
+      const label = `Mapeamento ${inputType === "brownfield" ? "Brownfield" : "Greenfield"} · ${inputData.trim()}`
+
       setIsProcessing(true)
       setResult(null)
       setError(null)
+      setLastProcessingTime(undefined)
+      setActivePipelineLabel(label)
+      setOrchestratorLogs([
+        {
+          id: `${clientRunId}-init`,
+          runId: clientRunId,
+          stepIndex: 0,
+          timestamp: new Date().toISOString(),
+          elapsedMs: 0,
+          stage: "request",
+          title: "Conectando ao orquestrador semântico",
+          detail: `Enviando sinal "${inputData.trim()}" para POST /api/orchestrator.`,
+          status: "running",
+          meta: {
+            modo: inputType,
+            ...(datatype?.trim() ? { datatype: datatype.trim() } : {}),
+          },
+        },
+      ])
 
       try {
-        const startTime = Date.now()
         const body: Record<string, string> = { inputData, inputType }
         if (description?.trim()) body.description = description.trim()
         if (datatype?.trim()) body.datatype = datatype.trim()
-        const response = await fetch("/api/orchestrator", {
+
+        const response = await fetch("/api/orchestrator?stream=1", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
           body: JSON.stringify(body),
         })
 
-        const data = await response.json().catch(() => ({}))
-
-        if (!response.ok) {
-          const msg = typeof data?.error === "string" ? data.error : `Erro ${response.status}: ${response.statusText}`
-          setError(msg)
-          return
-        }
-
-        setResult(data as AgentResult)
-        setLastProcessingTime(Date.now() - startTime)
+        await readOrchestratorStream<AgentResult>(response, {
+          onLog: pushLogEntry,
+          onResult: (data) => {
+            setResult(data)
+            setLastProcessingTime(Date.now() - startTime)
+            setUsageRefreshKey((k) => k + 1)
+          },
+          onError: (streamErr) => {
+            const msg = streamErr.error || "Falha ao processar sinal no orquestrador."
+            setError(msg)
+            setOrchestratorLogs((prev) => {
+              const hasErrorEntry = prev.some((item) => item.status === "error")
+              if (hasErrorEntry) return prev
+              return [
+                ...prev,
+                {
+                  id: `${clientRunId}-err`,
+                  runId: clientRunId,
+                  stepIndex: prev.length + 1,
+                  timestamp: new Date().toISOString(),
+                  elapsedMs: Date.now() - startTime,
+                  stage: "telemetry",
+                  title: "Execução interrompida",
+                  detail: msg,
+                  status: "error",
+                },
+              ]
+            })
+          },
+        })
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Erro de conexão"
         setError(msg)
+        pushLogEntry({
+          id: `${clientRunId}-net-err`,
+          runId: clientRunId,
+          stepIndex: 99,
+          timestamp: new Date().toISOString(),
+          elapsedMs: Date.now() - startTime,
+          stage: "telemetry",
+          title: "Erro de comunicação com o orquestrador",
+          detail: msg,
+          status: "error",
+        })
         console.error("Erro:", err)
       } finally {
         setIsProcessing(false)
       }
     },
-    []
+    [pushLogEntry]
   )
 
-  const handleProcessDatasheet = useCallback(async (file: File) => {
-    setIsProcessing(true)
-    setResult(null)
-    setError(null)
-
-    try {
+  const handleProcessDatasheet = useCallback(
+    async (file: File) => {
       const startTime = Date.now()
-      const formData = new FormData()
-      formData.append("file", file)
+      const clientRunId = `datasheet-${startTime}`
+      const fileSizeKb = Math.max(1, Math.round(file.size / 1024))
 
-      const response = await fetch("/api/extract-datasheet", {
-        method: "POST",
-        body: formData,
-      })
+      setIsProcessing(true)
+      setResult(null)
+      setError(null)
+      setLastProcessingTime(undefined)
+      setActivePipelineLabel(`Datasheet PDF · ${file.name}`)
+      setOrchestratorLogs([
+        {
+          id: `${clientRunId}-init`,
+          runId: clientRunId,
+          stepIndex: 0,
+          timestamp: new Date().toISOString(),
+          elapsedMs: 0,
+          stage: "request",
+          title: "Enviando datasheet PDF ao orquestrador",
+          detail: `Transmitindo "${file.name}" (${fileSizeKb} KB) para POST /api/extract-datasheet.`,
+          status: "running",
+          meta: { tamanhoKB: fileSizeKb },
+        },
+      ])
 
-      const data = await response.json().catch(() => ({}))
+      try {
+        const formData = new FormData()
+        formData.append("file", file)
 
-      if (!response.ok) {
-        const msg = typeof data?.error === "string" ? data.error : `Erro ${response.status}: ${response.statusText}`
+        const response = await fetch("/api/extract-datasheet?stream=1", {
+          method: "POST",
+          headers: {
+            Accept: "text/event-stream",
+          },
+          body: formData,
+        })
+
+        await readOrchestratorStream<AgentResult>(response, {
+          onLog: pushLogEntry,
+          onResult: (data) => {
+            setResult(data)
+            setLastProcessingTime(Date.now() - startTime)
+            setUsageRefreshKey((k) => k + 1)
+          },
+          onError: (streamErr) => {
+            const msg = streamErr.error || "Falha ao processar datasheet PDF."
+            setError(msg)
+            setOrchestratorLogs((prev) => {
+              const hasErrorEntry = prev.some((item) => item.status === "error")
+              if (hasErrorEntry) return prev
+              return [
+                ...prev,
+                {
+                  id: `${clientRunId}-err`,
+                  runId: clientRunId,
+                  stepIndex: prev.length + 1,
+                  timestamp: new Date().toISOString(),
+                  elapsedMs: Date.now() - startTime,
+                  stage: "telemetry",
+                  title: "Extração interrompida",
+                  detail: msg,
+                  status: "error",
+                },
+              ]
+            })
+          },
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro de conexão"
         setError(msg)
-        return
+        pushLogEntry({
+          id: `${clientRunId}-net-err`,
+          runId: clientRunId,
+          stepIndex: 99,
+          timestamp: new Date().toISOString(),
+          elapsedMs: Date.now() - startTime,
+          stage: "telemetry",
+          title: "Erro de comunicação ao enviar datasheet",
+          detail: msg,
+          status: "error",
+        })
+        console.error("Erro:", err)
+      } finally {
+        setIsProcessing(false)
       }
-
-      setResult(data as AgentResult)
-      setLastProcessingTime(Date.now() - startTime)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Erro de conexão"
-      setError(msg)
-      console.error("Erro:", err)
-    } finally {
-      setIsProcessing(false)
-    }
-  }, [])
+    },
+    [pushLogEntry]
+  )
 
   const canAdvance = () => {
     if (step === 1) return !!result && !isProcessing
@@ -129,14 +290,61 @@ export default function AgentePage() {
     if (step > 1) setStep((s) => s - 1)
   }
 
+  if (isLoading || !isAuthenticated || !user) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0c151b] text-[#eef4f2]">
+        <Loader2 className="mr-2.5 h-5 w-5 animate-spin text-[#6fe4d4]" />
+        <span className="text-sm text-[#9fb1ae]">Verificando sessão...</span>
+      </div>
+    )
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <Navigation />
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0c151b]/95 text-[#eef4f2] backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 lg:px-8">
+          <div className="flex items-center gap-4">
+            <Link
+              href="/backoffice"
+              className="inline-flex h-9 items-center gap-2 border border-white/15 bg-[#101e25] px-3 text-xs font-medium text-[#d4e1de] transition hover:border-[#6fe4d4] hover:text-white whitespace-nowrap"
+            >
+              <ArrowLeft className="h-3.5 w-3.5 text-[#6fe4d4]" />
+              Back Office
+            </Link>
+            <div className="hidden items-center gap-2.5 sm:flex">
+              <span className="flex h-7 w-7 items-center justify-center bg-[#6fe4d4] text-[#0c151b]">
+                <Waypoints className="h-4 w-4" />
+              </span>
+              <span className="text-sm font-semibold tracking-[-0.02em] text-white">
+                Semantic Agent
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 text-xs">
+            <span className="hidden border border-white/10 bg-[#101e25] px-3 py-1.5 text-[#8fa19e] md:inline-flex items-center gap-2">
+              Créditos:
+              <strong className="font-mono tabular-nums text-[#6fe4d4]">
+                {user.creditsBalance.toLocaleString("pt-BR")}
+              </strong>
+            </span>
+            {isAdmin && (
+              <Link
+                href="/admin"
+                className="inline-flex h-9 items-center gap-1.5 border border-[#6fe4d4]/30 bg-[#10252b] px-3 text-xs font-medium text-[#6fe4d4] transition hover:bg-[#14333b] whitespace-nowrap"
+              >
+                <Shield className="h-3.5 w-3.5" />
+                Admin
+              </Link>
+            )}
+          </div>
+        </div>
+      </header>
 
       <main className="flex-1 flex flex-col">
         {/* Header */}
         <div className="border-b border-border px-4 py-3 lg:px-6">
-          <div className="mx-auto max-w-3xl flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="mx-auto max-w-4xl flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h1 className="text-lg font-bold text-foreground font-sans">
                 Workspace Semantic Agent
@@ -173,7 +381,7 @@ export default function AgentePage() {
 
         {/* Stepper */}
         <div className="border-b border-border px-4 py-3 lg:px-6 bg-card/50">
-          <div className="mx-auto max-w-3xl flex items-center justify-between gap-2">
+          <div className="mx-auto max-w-4xl flex items-center justify-between gap-2">
             {STEPS.map((s, i) => (
               <div key={s.id} className="flex items-center gap-2 flex-1">
                 <button
@@ -206,7 +414,7 @@ export default function AgentePage() {
 
         {/* Content */}
         <div className="flex-1 px-4 py-6 lg:px-6 lg:py-8">
-          <div className="mx-auto max-w-3xl flex flex-col gap-6">
+          <div className="mx-auto max-w-4xl flex flex-col gap-8">
             {/* Página 1: Dados */}
             {step === 1 && (
               <>
@@ -307,11 +515,22 @@ export default function AgentePage() {
                 </div>
               </>
             )}
+            {/* Console de Logs em tempo real do orquestrador */}
+            <OrchestratorLogConsole
+              logs={orchestratorLogs}
+              isProcessing={isProcessing}
+              pipelineLabel={activePipelineLabel}
+              totalDurationMs={lastProcessingTime}
+              onClear={handleClearLogs}
+            />
+
+            {/* Consumo mensal acumulado de créditos */}
+            <CreditUsageChart refreshKey={usageRefreshKey} />
           </div>
         </div>
 
         <footer className="border-t border-border px-6 py-3">
-          <div className="mx-auto max-w-3xl flex flex-col sm:flex-row items-center justify-between gap-2">
+          <div className="mx-auto max-w-4xl flex flex-col sm:flex-row items-center justify-between gap-2">
             <p className="text-[10px] text-muted-foreground font-sans">
               Semantic Agent · Workspace de inteligência industrial
             </p>

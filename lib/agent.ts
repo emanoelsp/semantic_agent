@@ -26,11 +26,20 @@ NUNCA converse. NUNCA justifique.`
   }
 }
 
+export interface AgentProgressEvent {
+  stage: "rag" | "llm"
+  title: string
+  detail: string
+  status: "running" | "success" | "warning"
+  meta?: Record<string, string | number | boolean>
+}
+
 export interface AgentInput {
   inputData: string
   inputType?: "brownfield" | "greenfield"
   description?: string
   datatype?: string
+  onProgress?: (event: AgentProgressEvent) => void
 }
 
 export interface AgentOutput {
@@ -42,6 +51,11 @@ export interface AgentOutput {
     candidates: number
     selected: number
     billedSearchUnits: number
+  }
+  serviceLatencies: {
+    geminiMs?: number
+    pineconeMs?: number
+    cohereMs?: number
   }
   usage: AgentUsage
 }
@@ -73,11 +87,20 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
   let retrievalProvider: "none" | "local" | "pinecone" | "cohere" = "none"
   let billedSearchUnits = 0
   let candidateCount = 0
+  let pineconeMs: number | undefined
+  let cohereMs: number | undefined
 
   try {
     const retrievalQuery = [input.inputData, input.description, input.datatype]
       .filter(Boolean)
       .join(" | ")
+    input.onProgress?.({
+      stage: "rag",
+      title: "Consulta híbrida no catálogo ECLASS 14.0",
+      detail: `Buscando propriedades semânticas candidatas para "${input.inputData}".`,
+      status: "running",
+    })
+    const retrievalStart = Date.now()
     retrievedContext = await retrieveHybridEclassContext(
       retrievalQuery,
       {
@@ -85,27 +108,75 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
         correctiveRetryQuery: input.description || input.inputData.replace(/[._:/%]+/g, " "),
       }
     )
+    const retrievalElapsed = Math.max(1, Date.now() - retrievalStart)
     candidateCount = retrievedContext.length
     retrievalProvider = retrievedContext.length
       ? retrievedContext.some((match) => match.metadata.source !== "eclass-local-catalog")
         ? "pinecone"
         : "local"
       : "none"
+    if (retrievalProvider === "pinecone") {
+      pineconeMs = retrievalElapsed
+    }
+
+    input.onProgress?.({
+      stage: "rag",
+      title:
+        candidateCount > 0
+          ? "Evidências ECLASS recuperadas"
+          : "Nenhuma evidência vetorial encontrada",
+      detail:
+        candidateCount > 0
+          ? `${candidateCount} candidatos retornados via ${
+              retrievalProvider === "pinecone" ? "Pinecone + catálogo híbrido" : "catálogo ECLASS local"
+            }.`
+          : "Seguindo com inferência direta sobre o catálogo mestre do modelo.",
+      status: candidateCount > 0 ? "success" : "warning",
+      meta: {
+        provedor: retrievalProvider,
+        candidatos: candidateCount,
+      },
+    })
 
     if (retrievedContext.length && isCohereRerankConfigured()) {
       try {
+        input.onProgress?.({
+          stage: "rag",
+          title: "Reclassificação semântica (Cohere Rerank)",
+          detail: `Reordenando ${retrievedContext.length} candidatos por aderência contextual.`,
+          status: "running",
+        })
+        const cohereStart = Date.now()
         const reranked = await rerankEclassContext(
           [input.inputData, input.description, input.datatype].filter(Boolean).join(" | "),
           retrievedContext
         )
+        cohereMs = Math.max(1, Date.now() - cohereStart)
         retrievedContext = reranked.matches
         billedSearchUnits = reranked.billedSearchUnits
         retrievalProvider = "cohere"
+        input.onProgress?.({
+          stage: "rag",
+          title: "Reclassificação Cohere concluída",
+          detail: `Selecionados os ${retrievedContext.length} candidatos mais relevantes.`,
+          status: "success",
+          meta: {
+            selecionados: retrievedContext.length,
+            searchUnits: billedSearchUnits,
+          },
+        })
       } catch (error) {
         // Fused candidates remain valid evidence if Cohere is unavailable.
         // Keep the pipeline available and expose the actual retrieval source.
         console.warn("[agent/rerank] Cohere indisponível; usando ranking híbrido", error)
         retrievedContext = retrievedContext.slice(0, 8)
+        input.onProgress?.({
+          stage: "rag",
+          title: "Cohere indisponível — mantido ranking híbrido",
+          detail: `Top ${retrievedContext.length} candidatos preservados pela busca híbrida.`,
+          status: "warning",
+          meta: { selecionados: retrievedContext.length },
+        })
       }
     } else {
       retrievedContext = retrievedContext.slice(0, 8)
@@ -114,6 +185,12 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
     // The local checked catalog remains the safe fallback. Do not send an
     // ungrounded error or fabricated context to the model.
     console.warn("[agent/rag] Recuperação híbrida indisponível", error)
+    input.onProgress?.({
+      stage: "rag",
+      title: "Recuperação híbrida indisponível",
+      detail: "Continuando com inferência direta e catálogo mestre local de validação.",
+      status: "warning",
+    })
   }
 
   const retrievedPrompt = retrievedContext.length
@@ -122,6 +199,18 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
         .join("\n")}\nUse somente IRDIs presentes nesse contexto ou no catálogo mestre.\n`
     : ""
 
+  input.onProgress?.({
+    stage: "llm",
+    title: "Inferência semântica TOON (Gemini 2.5 Flash)",
+    detail: `Enviando entrada compacta TOON com ${retrievedContext.length} evidências de contexto.`,
+    status: "running",
+    meta: {
+      modelo: "gemini-2.5-flash",
+      evidencias: retrievedContext.length,
+    },
+  })
+
+  const geminiStart = Date.now()
   const response = await ai.models.generateContent({
     model: "gemini-2.5-flash",
     contents: `${userToon}${retrievedPrompt}`,
@@ -132,6 +221,7 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
       maxOutputTokens: 512,
     },
   })
+  const geminiMs = Math.max(1, Date.now() - geminiStart)
 
   const text = response.text?.trim() ?? ""
   if (!text) {
@@ -145,6 +235,19 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
     cohereSearchUnits: billedSearchUnits,
   }
 
+  input.onProgress?.({
+    stage: "llm",
+    title: "Resposta TOON gerada pelo modelo",
+    detail: "Mapeamento semântico recebido do motor Gemini.",
+    status: "success",
+    meta: {
+      tokensEntrada: usage.geminiInputTokens,
+      tokensSaida: usage.geminiOutputTokens,
+      tokensTotal: usage.geminiTotalTokens,
+      latenciaGeminiMs: geminiMs,
+    },
+  })
+
   return {
     toonOutput: text,
     source: retrievedContext.length ? "rag" : "llm",
@@ -154,6 +257,11 @@ export async function invokeAgent(input: AgentInput): Promise<AgentOutput> {
       candidates: candidateCount,
       selected: retrievedContext.length,
       billedSearchUnits,
+    },
+    serviceLatencies: {
+      ...(geminiMs !== undefined ? { geminiMs } : {}),
+      ...(pineconeMs !== undefined ? { pineconeMs } : {}),
+      ...(cohereMs !== undefined ? { cohereMs } : {}),
     },
     usage,
   }

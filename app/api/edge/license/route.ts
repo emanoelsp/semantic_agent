@@ -112,15 +112,25 @@ export async function POST(request: NextRequest) {
     })
 
     if (!quotaResult.allowed || !quotaResult.profile) {
+      const isCapacityBlock = quotaResult.code === "CAPACITY_THRESHOLD_EXCEEDED"
       return NextResponse.json(
         {
           allowed: false,
           code: quotaResult.code || "PAYMENT_REQUIRED",
           error: quotaResult.reason || "Licença sem saldo ou pagamento pendente.",
           remainingEdgeQuota: quotaResult.profile?.edgeTelemetryQuota ?? 0,
-          topupUrl: `/faturamento?reason=${quotaResult.code || "quota_depleted"}`,
+          ...(isCapacityBlock
+            ? {}
+            : { topupUrl: `/faturamento?reason=${quotaResult.code || "quota_depleted"}` }),
         },
-        { status: quotaResult.code === "AUTH_REQUIRED" ? 401 : 402 }
+        {
+          status:
+            quotaResult.code === "AUTH_REQUIRED"
+              ? 401
+              : isCapacityBlock
+                ? 429
+                : 402,
+        }
       )
     }
 

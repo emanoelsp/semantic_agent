@@ -7,13 +7,16 @@ import {
 import {
   authenticateRequest,
   consumeQuotaTransactional,
+  recordUsageEvent,
   refundQuotaTransactional,
   saveAssetPackage,
 } from "@/lib/firebase/admin"
 import { quoteBilling } from "@/lib/pricing"
+import crypto from "crypto"
 
 // POST /api/export-aasx -> Generates an IEC 63278-1 / IDTA-01005-3-0 `.aasx` binary package
 export async function POST(request: NextRequest) {
+  const startTime = Date.now()
   let chargedUid: string | undefined
   let chargedCredits = 0
   try {
@@ -58,14 +61,15 @@ export async function POST(request: NextRequest) {
       creditsToConsume: quote.credits,
     })
     if (!quota.allowed || !quota.profile) {
+      const isCapacityBlock = quota.code === "CAPACITY_THRESHOLD_EXCEEDED"
       return NextResponse.json(
         {
           error: quota.reason || "Créditos insuficientes para gerar o pacote AASX",
           code: quota.code || "QUOTA_DEPLETED",
           quote,
-          topupUrl: "/faturamento",
+          ...(isCapacityBlock ? {} : { topupUrl: "/faturamento" }),
         },
-        { status: quota.code === "PAYMENT_REQUIRED" ? 402 : 402 }
+        { status: isCapacityBlock ? 429 : 402 }
       )
     }
     chargedUid = auth.user.uid
@@ -83,6 +87,20 @@ export async function POST(request: NextRequest) {
       },
       aasxBuffer
     )
+
+    await recordUsageEvent({
+      uid: auth.user.uid,
+      operation: "aasx",
+      requestId: crypto.randomUUID(),
+      creditsConsumed: chargedCredits,
+      inputType: "aasx",
+      source: "export-aasx",
+      status: "success",
+      hitl: false,
+      latencyMs: Date.now() - startTime,
+    }).catch((error) => {
+      console.error("[api/export-aasx] Falha ao registrar usage_events", error)
+    })
 
     const safeFilename = (assetId || sourceTag || "industrial-asset")
       .replace(/[^a-zA-Z0-9_-]/g, "_")

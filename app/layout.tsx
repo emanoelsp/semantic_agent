@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
 import { Analytics } from '@vercel/analytics/next'
 import { PRODUCT_DESCRIPTOR, PRODUCT_NAME, PRODUCT_TAGLINE } from '@/lib/brand'
+import { AuthProvider } from '@/components/auth-provider'
+import { BudgetAlertsProvider } from '@/components/budget-alerts-provider'
 import './globals.css'
 
 const _geist = Geist({ subsets: ["latin"] });
@@ -26,7 +28,9 @@ export default function RootLayout({
   return (
     <html lang="pt-BR" className="dark">
       <body className="font-sans antialiased bg-background text-foreground">
-        {children}
+        <AuthProvider>
+          <BudgetAlertsProvider>{children}</BudgetAlertsProvider>
+        </AuthProvider>
         <Analytics />
       </body>
     </html>

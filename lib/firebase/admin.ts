@@ -15,28 +15,64 @@ import crypto from "crypto"
 import fs from "fs"
 import path from "path"
 import os from "os"
+import { publishSystemLog } from "@/lib/system-logs-bus"
 
 // All Firestore collections owned by this product share one namespace prefix.
 // This prevents collisions when the Firebase project is reused by other apps.
 const FIRESTORE_COLLECTIONS = {
   users: "semantic_agent_users",
   usageEvents: "semantic_agent_usage_events",
+  budgetAlerts: "semantic_agent_budget_alerts",
   paymentTransactions: "semantic_agent_payment_transactions",
   hitlReviews: "semantic_agent_hitl_reviews",
   aasPackages: "semantic_agent_aas_packages",
+  auditLogs: "semantic_agent_audit_logs",
+  systemSettings: "semantic_agent_system_settings",
 } as const
+
+export interface MonthlyBudgetSettings {
+  limitCredits: number | null
+  warningThresholdPercent: number
+  emailAlertsEnabled: boolean
+  alertEmail?: string
+  notifyAt80: boolean
+  notifyAt90: boolean
+  updatedAt: string
+}
+
+export interface BudgetAlertRecord {
+  id: string
+  uid: string
+  monthKey: string
+  monthLabel: string
+  thresholdPercent: 80 | 90 | 100
+  consumedCredits: number
+  limitCredits: number
+  usagePercent: number
+  recipientEmail: string
+  emailStatus: "sent" | "not_configured" | "failed" | "skipped"
+  emailProviderId?: string
+  emailError?: string
+  isTest?: boolean
+  read: boolean
+  createdAt: string
+}
 
 export interface UserProfile {
   uid: string
   email: string
   displayName: string
+  organizationId?: string
   company?: string
+  role?: "user" | "admin"
+  status?: "active" | "suspended"
   passwordHash?: string // Used when Firebase Client Auth env vars are not yet set
   plan: "unpaid" | "pay_as_you_go" | "enterprise"
   hasPaidAccess: boolean // Strict requirement: Semantic Agent API only works after payment
   creditsBalance: number // 1 credit = 1 datasheet/variable mapping call
   edgeTelemetryQuota: number // Remaining Node-RED edge messages
   apiKey: string // Edge & API license token (sk_edge_ind40_...)
+  monthlyBudget?: MonthlyBudgetSettings
   createdAt: string
   updatedAt: string
 }
@@ -102,15 +138,115 @@ export interface AssetPackageRecord {
 export interface UsageEventRecord {
   id: string
   uid: string
-  operation: "mapping" | "datasheet" | "telemetry"
+  operation: "mapping" | "datasheet" | "aasx" | "telemetry"
   requestId: string
+  creditsConsumed?: number
   inputType?: string
   source?: string
   status: "success" | "warning" | "error"
   hitl: boolean
   latencyMs: number
+  serviceLatencies?: {
+    geminiMs?: number
+    pineconeMs?: number
+    cohereMs?: number
+  }
+  serviceStatuses?: {
+    gemini?: "ok" | "error"
+    pinecone?: "ok" | "error"
+    cohere?: "ok" | "error"
+  }
+  serviceErrors?: {
+    gemini?: string
+    pinecone?: string
+    cohere?: string
+  }
   usage?: Record<string, number>
   providerCostEstimate?: Record<string, unknown>
+  createdAt: string
+}
+
+export type AdminAuditActionType =
+  | "user_suspended"
+  | "user_reactivated"
+  | "admin_role_assigned"
+  | "admin_role_revoked"
+  | "api_key_rotated"
+  | "plan_or_credits_updated"
+  | "payment_approved"
+  | "hitl_resolved"
+  | "alert_settings_updated"
+  | "credit_thresholds_updated"
+  | "onboarding_validated"
+
+export type OnboardingStepId = "firebase" | "resend" | "pinecone" | "gemini"
+
+export interface OnboardingStepValidationRecord {
+  validated: boolean
+  validatedAt?: string
+  validatedBy?: string
+  latencyMs?: number | null
+  summary?: string
+}
+
+export interface AdminOnboardingState {
+  completed: boolean
+  completedAt?: string
+  completedBy?: string
+  steps: Record<OnboardingStepId, OnboardingStepValidationRecord>
+  updatedAt: string
+}
+
+export type SubscriptionPlanId = "unpaid" | "pay_as_you_go" | "enterprise"
+
+export interface PlanCreditThresholdRule {
+  plan: SubscriptionPlanId
+  label: string
+  dailyGlobalLimitCredits: number
+  monthlyGlobalLimitCredits: number
+  maxCreditsPerAccountMonth: number
+  maxCreditsPerRequest: number
+  warningPercent: number
+  enforceHardCap: boolean
+}
+
+export interface AdminCreditThresholdsSettings {
+  contractedInfraMonthlyCapacity: number
+  enforcementEnabled: boolean
+  plans: Record<SubscriptionPlanId, PlanCreditThresholdRule>
+  updatedBy?: string
+  updatedAt: string
+}
+
+export interface AdminAlertSettings {
+  enabled: boolean
+  dailyCreditsCriticalLimit: number
+  monthlyCreditsCriticalLimit: number
+  warningPercent: number
+  maxAvgLatencyMs: number
+  maxPendingHitlQueue: number
+  maxErrorRatePercent: number
+  notificationEmails: string[]
+  notifyOnConsumptionOverload: boolean
+  notifyOnLatencyDegradation: boolean
+  notifyOnPipelineFailures: boolean
+  updatedBy?: string
+  updatedAt: string
+}
+
+export interface AdminAuditLogRecord {
+  id: string
+  action: AdminAuditActionType
+  severity: "critical" | "warning" | "info"
+  actorUid: string
+  actorEmail: string
+  actorRole: "admin" | "user" | "system"
+  targetUid?: string
+  targetEmail?: string
+  targetLabel?: string
+  summary: string
+  metadata?: Record<string, string | number | boolean>
+  ipAddress?: string
   createdAt: string
 }
 
@@ -133,6 +269,11 @@ interface LocalStoreData {
   payments: Record<string, PaymentTransactionRecord>
   assets: Record<string, AssetPackageRecord>
   usageEvents: UsageEventRecord[]
+  budgetAlerts?: Record<string, BudgetAlertRecord>
+  auditLogs?: AdminAuditLogRecord[]
+  alertSettings?: AdminAlertSettings
+  creditThresholds?: AdminCreditThresholdsSettings
+  onboardingState?: AdminOnboardingState
 }
 
 function loadLocalStore(): LocalStoreData {
@@ -140,12 +281,26 @@ function loadLocalStore(): LocalStoreData {
     if (fs.existsSync(LOCAL_DB_FILE)) {
       const raw = fs.readFileSync(LOCAL_DB_FILE, "utf-8")
       const parsed = JSON.parse(raw) as LocalStoreData
-      if (parsed && parsed.users) return parsed
+      if (parsed && parsed.users) {
+        return {
+          ...parsed,
+          budgetAlerts: parsed.budgetAlerts ?? {},
+          auditLogs: parsed.auditLogs ?? [],
+        }
+      }
     }
   } catch {
     // ignore
   }
-  return { users: {}, hitlQueue: {}, payments: {}, assets: {}, usageEvents: [] }
+  return {
+    users: {},
+    hitlQueue: {},
+    payments: {},
+    assets: {},
+    usageEvents: [],
+    budgetAlerts: {},
+    auditLogs: [],
+  }
 }
 
 function saveLocalStore(data: LocalStoreData): void {
@@ -302,9 +457,52 @@ export async function recordUsageEvent(
   return record
 }
 
+export async function listUsageEvents(uid: string): Promise<UsageEventRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.usageEvents)
+      .where("uid", "==", uid)
+      .limit(2000)
+      .get()
+    return snap.docs
+      .map((doc) => doc.data() as UsageEventRecord)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  }
+
+  const store = loadLocalStore()
+  return (store.usageEvents ?? [])
+    .filter((event) => event.uid === uid)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+}
+
 // =============================================================================
 // User Registration, Authentication & Profile Management
 // =============================================================================
+
+const DEFAULT_ADMIN_EMAILS = ["emanoelsp@gmail.com"]
+
+export function isConfiguredAdminEmail(email?: string | null): boolean {
+  if (!email) return false
+  const normalized = email.trim().toLowerCase()
+  const envEmails = (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+  const configured = envEmails.length > 0 ? envEmails : DEFAULT_ADMIN_EMAILS
+  return configured.includes(normalized)
+}
+
+function normalizeUserRecord(u: UserProfile): UserProfile {
+  const role: "user" | "admin" =
+    u.role === "admin" || isConfiguredAdminEmail(u.email) ? "admin" : "user"
+  const status: "active" | "suspended" = u.status === "suspended" ? "suspended" : "active"
+  return {
+    ...u,
+    role,
+    status,
+  }
+}
 
 export async function registerUserAccount(params: {
   email: string
@@ -313,6 +511,7 @@ export async function registerUserAccount(params: {
   company?: string
 }): Promise<{ user: UserProfile; sessionToken: string }> {
   const normalizedEmail = params.email.trim().toLowerCase()
+  const initialRole: "user" | "admin" = isConfiguredAdminEmail(normalizedEmail) ? "admin" : "user"
   const { db, auth } = getFirebaseAdmin()
 
   if (db) {
@@ -344,6 +543,8 @@ export async function registerUserAccount(params: {
       email: normalizedEmail,
       displayName: params.displayName.trim(),
       company: params.company?.trim() || "Indústria 4.0",
+      role: initialRole,
+      status: "active",
       passwordHash: hashPassword(params.password),
       plan: "unpaid",
       hasPaidAccess: false,
@@ -372,6 +573,8 @@ export async function registerUserAccount(params: {
     email: normalizedEmail,
     displayName: params.displayName.trim(),
     company: params.company?.trim() || "Indústria 4.0",
+    role: initialRole,
+    status: "active",
     passwordHash: hashPassword(params.password),
     plan: "unpaid",
     hasPaidAccess: false,
@@ -418,6 +621,9 @@ export async function loginUserAccount(params: {
     } else {
       profile = userDoc.data() as UserProfile
     }
+    if (profile.status === "suspended") {
+      throw new Error("Esta conta está suspensa. Entre em contato com o administrador.")
+    }
     const sessionToken = createSessionToken(profile.uid, profile.email)
     return { user: sanitizeUser(profile), sessionToken }
   }
@@ -435,6 +641,9 @@ export async function loginUserAccount(params: {
       throw new Error("Credenciais inválidas ou conta não encontrada.")
     }
     const profile = snap.docs[0]!.data() as UserProfile
+    if (profile.status === "suspended") {
+      throw new Error("Esta conta está suspensa. Entre em contato com o administrador.")
+    }
     if (profile.passwordHash && !verifyPassword(password, profile.passwordHash)) {
       throw new Error("Senha incorreta.")
     }
@@ -447,6 +656,9 @@ export async function loginUserAccount(params: {
   if (!profile) {
     throw new Error("Conta não encontrada. Crie sua conta primeiro.")
   }
+  if (profile.status === "suspended") {
+    throw new Error("Esta conta está suspensa. Entre em contato com o administrador.")
+  }
   if (profile.passwordHash && !verifyPassword(password, profile.passwordHash)) {
     throw new Error("Senha incorreta.")
   }
@@ -456,7 +668,8 @@ export async function loginUserAccount(params: {
 }
 
 export function sanitizeUser(u: UserProfile): UserProfile {
-  const copy = { ...u }
+  const normalized = normalizeUserRecord(u)
+  const copy = { ...normalized }
   delete copy.passwordHash
   return copy
 }
@@ -464,7 +677,8 @@ export function sanitizeUser(u: UserProfile): UserProfile {
 export type PublicUserProfile = Omit<UserProfile, "passwordHash" | "apiKey">
 
 export function publicUser(u: UserProfile): PublicUserProfile {
-  const copy = { ...u } as Partial<UserProfile>
+  const normalized = normalizeUserRecord(u)
+  const copy = { ...normalized } as Partial<UserProfile>
   delete copy.passwordHash
   delete copy.apiKey
   return copy as PublicUserProfile
@@ -517,6 +731,155 @@ export async function rotateEdgeToken(uid: string): Promise<string> {
   return newToken
 }
 
+export async function updateUserMonthlyBudget(
+  uid: string,
+  params: {
+    limitCredits: number | null
+    warningThresholdPercent?: number
+    emailAlertsEnabled?: boolean
+    alertEmail?: string | null
+    notifyAt80?: boolean
+    notifyAt90?: boolean
+  }
+): Promise<MonthlyBudgetSettings> {
+  const now = new Date().toISOString()
+  const existingUser = await getUserProfileByUid(uid)
+  const prev = existingUser?.monthlyBudget
+
+  const normalizedLimit =
+    params.limitCredits === null
+      ? null
+      : Math.min(1_000_000, Math.max(1, Math.round(params.limitCredits)))
+  const normalizedThreshold =
+    typeof params.warningThresholdPercent === "number" &&
+    Number.isFinite(params.warningThresholdPercent)
+      ? Math.min(95, Math.max(50, Math.round(params.warningThresholdPercent)))
+      : (prev?.warningThresholdPercent ?? 80)
+
+  const resolvedEmail =
+    params.alertEmail === null
+      ? existingUser?.email
+      : typeof params.alertEmail === "string" && params.alertEmail.trim()
+        ? params.alertEmail.trim().toLowerCase()
+        : (prev?.alertEmail ?? existingUser?.email)
+
+  const nextBudget: MonthlyBudgetSettings = {
+    limitCredits: normalizedLimit,
+    warningThresholdPercent: normalizedThreshold,
+    emailAlertsEnabled: params.emailAlertsEnabled ?? prev?.emailAlertsEnabled ?? true,
+    ...(resolvedEmail ? { alertEmail: resolvedEmail } : {}),
+    notifyAt80: params.notifyAt80 ?? prev?.notifyAt80 ?? true,
+    notifyAt90: params.notifyAt90 ?? prev?.notifyAt90 ?? true,
+    updatedAt: now,
+  }
+
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db.collection(FIRESTORE_COLLECTIONS.users).doc(uid).update({
+      monthlyBudget: nextBudget,
+      updatedAt: now,
+    })
+    return nextBudget
+  }
+
+  const store = loadLocalStore()
+  const user = store.users[uid]
+  if (!user) throw new Error("Usuário não encontrado")
+  user.monthlyBudget = nextBudget
+  user.updatedAt = now
+  saveLocalStore(store)
+  return nextBudget
+}
+
+export async function listBudgetAlerts(uid: string): Promise<BudgetAlertRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.budgetAlerts)
+      .where("uid", "==", uid)
+      .limit(40)
+      .get()
+    return snap.docs
+      .map((doc) => doc.data() as BudgetAlertRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+
+  const store = loadLocalStore()
+  return Object.values(store.budgetAlerts ?? {})
+    .filter((item) => item.uid === uid)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 40)
+}
+
+export async function getBudgetAlertById(id: string): Promise<BudgetAlertRecord | null> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const doc = await db.collection(FIRESTORE_COLLECTIONS.budgetAlerts).doc(id).get()
+    return doc.exists ? (doc.data() as BudgetAlertRecord) : null
+  }
+
+  const store = loadLocalStore()
+  return store.budgetAlerts?.[id] ?? null
+}
+
+export async function saveBudgetAlert(record: BudgetAlertRecord): Promise<BudgetAlertRecord> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db.collection(FIRESTORE_COLLECTIONS.budgetAlerts).doc(record.id).set(record)
+    return record
+  }
+
+  const store = loadLocalStore()
+  store.budgetAlerts = {
+    ...(store.budgetAlerts ?? {}),
+    [record.id]: record,
+  }
+  saveLocalStore(store)
+  return record
+}
+
+export async function markBudgetAlertsRead(uid: string, alertId?: string): Promise<void> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    if (alertId) {
+      const ref = db.collection(FIRESTORE_COLLECTIONS.budgetAlerts).doc(alertId)
+      const snap = await ref.get()
+      if (!snap.exists) return
+      const existing = snap.data() as BudgetAlertRecord
+      if (existing.uid !== uid) return
+      await ref.update({ read: true })
+      return
+    }
+
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.budgetAlerts)
+      .where("uid", "==", uid)
+      .where("read", "==", false)
+      .limit(50)
+      .get()
+    await Promise.all(snap.docs.map((doc) => doc.ref.update({ read: true })))
+    return
+  }
+
+  const store = loadLocalStore()
+  const alerts = store.budgetAlerts ?? {}
+  let changed = false
+  for (const key of Object.keys(alerts)) {
+    const item = alerts[key]
+    if (!item || item.uid !== uid) continue
+    if (!alertId || item.id === alertId) {
+      if (!item.read) {
+        item.read = true
+        changed = true
+      }
+    }
+  }
+  if (changed) {
+    store.budgetAlerts = alerts
+    saveLocalStore(store)
+  }
+}
+
 /**
  * Resolves the authenticated user from either:
  * 1. `Authorization: Bearer sk_edge_ind40_...` (API / Node-RED Edge token)
@@ -548,6 +911,14 @@ export async function authenticateRequest(request: Request): Promise<{
         statusCode: 401,
       }
     }
+    if (user.status === "suspended") {
+      return {
+        authenticated: false,
+        user: null,
+        error: "Conta suspensa pelo administrador.",
+        statusCode: 403,
+      }
+    }
     return { authenticated: true, user }
   }
 
@@ -565,6 +936,14 @@ export async function authenticateRequest(request: Request): Promise<{
     if (payload) {
       const user = await getUserProfileByUid(payload.uid)
       if (user) {
+        if (user.status === "suspended") {
+          return {
+            authenticated: false,
+            user: null,
+            error: "Conta suspensa pelo administrador.",
+            statusCode: 403,
+          }
+        }
         return { authenticated: true, user }
       }
     }
@@ -582,6 +961,110 @@ export async function authenticateRequest(request: Request): Promise<{
 // Strict Paid-Only Quota Consumption (Firestore Atomic Transaction)
 // =============================================================================
 
+function evaluateCreditThresholdPolicy(params: {
+  profile: UserProfile
+  creditsDelta: number
+  thresholds: AdminCreditThresholdsSettings
+  usageSnapshot: {
+    byPlan: Record<SubscriptionPlanId, { daily: number; monthly: number }>
+    byUidMonthly: Record<string, number>
+    platformMonthlyUsed: number
+  } | null
+}): { allowed: true } | { allowed: false; reason: string; ruleKey: string } {
+  const { profile, creditsDelta, thresholds, usageSnapshot } = params
+  if (creditsDelta <= 0 || !thresholds.enforcementEnabled) {
+    return { allowed: true }
+  }
+
+  const planRule = thresholds.plans[profile.plan]
+  if (!planRule?.enforceHardCap) {
+    return { allowed: true }
+  }
+
+  if (creditsDelta > planRule.maxCreditsPerRequest) {
+    return {
+      allowed: false,
+      ruleKey: "max_credits_per_request",
+      reason: `Requisição excede o teto por operação do plano ${planRule.label} (${creditsDelta} > ${planRule.maxCreditsPerRequest} créditos).`,
+    }
+  }
+
+  const planUsage = usageSnapshot?.byPlan[profile.plan]
+  const accountMonthlyUsed = usageSnapshot?.byUidMonthly[profile.uid] ?? 0
+  if (
+    planRule.maxCreditsPerAccountMonth > 0 &&
+    accountMonthlyUsed + creditsDelta > planRule.maxCreditsPerAccountMonth
+  ) {
+    return {
+      allowed: false,
+      ruleKey: "max_credits_per_account_month",
+      reason: `Teto mensal por conta do plano ${planRule.label} atingido (${accountMonthlyUsed}/${planRule.maxCreditsPerAccountMonth} créditos).`,
+    }
+  }
+
+  if (
+    planUsage &&
+    planRule.dailyGlobalLimitCredits > 0 &&
+    planUsage.daily + creditsDelta > planRule.dailyGlobalLimitCredits
+  ) {
+    return {
+      allowed: false,
+      ruleKey: "daily_global_limit",
+      reason: `Limite global diário do plano ${planRule.label} atingido (${planUsage.daily}/${planRule.dailyGlobalLimitCredits} créditos) para proteção de capacidade da infraestrutura.`,
+    }
+  }
+
+  if (
+    planUsage &&
+    planRule.monthlyGlobalLimitCredits > 0 &&
+    planUsage.monthly + creditsDelta > planRule.monthlyGlobalLimitCredits
+  ) {
+    return {
+      allowed: false,
+      ruleKey: "monthly_global_limit",
+      reason: `Limite global mensal do plano ${planRule.label} atingido (${planUsage.monthly}/${planRule.monthlyGlobalLimitCredits} créditos) para proteção de capacidade da infraestrutura.`,
+    }
+  }
+
+  if (
+    usageSnapshot &&
+    thresholds.contractedInfraMonthlyCapacity > 0 &&
+    usageSnapshot.platformMonthlyUsed + creditsDelta >
+      thresholds.contractedInfraMonthlyCapacity
+  ) {
+    return {
+      allowed: false,
+      ruleKey: "contracted_infra_monthly_capacity",
+      reason: `Capacidade mensal contratada da infraestrutura atingida (${usageSnapshot.platformMonthlyUsed}/${thresholds.contractedInfraMonthlyCapacity} créditos). Operação bloqueada para proteção do cluster.`,
+    }
+  }
+
+  return { allowed: true }
+}
+
+function logCapacityGuardBlock(
+  profile: UserProfile,
+  creditsDelta: number,
+  ruleKey: string,
+  reason: string
+): void {
+  publishSystemLog({
+    id: `cap-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+    timestamp: new Date().toISOString(),
+    severity: "warn",
+    source: "alert",
+    stage: "capacity-guard",
+    title: `Bloqueio de capacidade (${profile.plan})`,
+    detail: reason,
+    actorEmail: profile.email,
+    meta: {
+      plan: profile.plan,
+      ruleKey,
+      creditsDelta,
+    },
+  })
+}
+
 export async function consumeQuotaTransactional(params: {
   uid?: string
   edgeToken?: string
@@ -591,11 +1074,28 @@ export async function consumeQuotaTransactional(params: {
   allowed: boolean
   profile: UserProfile | null
   reason?: string
-  code?: "AUTH_REQUIRED" | "PAYMENT_REQUIRED" | "QUOTA_DEPLETED"
+  code?:
+    | "AUTH_REQUIRED"
+    | "PAYMENT_REQUIRED"
+    | "QUOTA_DEPLETED"
+    | "CAPACITY_THRESHOLD_EXCEEDED"
 }> {
   const creditsDelta = params.creditsToConsume ?? 0
   const edgeDelta = params.edgeMessagesToConsume ?? 0
   const { db } = getFirebaseAdmin()
+
+  let globalThresholdSnapshot: AdminCreditThresholdsSettings | null = null
+  let planUsageSnapshot: {
+    byPlan: Record<SubscriptionPlanId, { daily: number; monthly: number }>
+    byUidMonthly: Record<string, number>
+    platformMonthlyUsed: number
+  } | null = null
+  if (creditsDelta > 0) {
+    globalThresholdSnapshot = await getAdminCreditThresholds().catch(() => null)
+    if (globalThresholdSnapshot?.enforcementEnabled) {
+      planUsageSnapshot = await computePlanCreditConsumptionTotals().catch(() => null)
+    }
+  }
 
   if (db) {
     return db.runTransaction(async (tx) => {
@@ -664,6 +1164,24 @@ export async function consumeQuotaTransactional(params: {
         }
       }
 
+      if (creditsDelta > 0 && globalThresholdSnapshot) {
+        const policyCheck = evaluateCreditThresholdPolicy({
+          profile,
+          creditsDelta,
+          thresholds: globalThresholdSnapshot,
+          usageSnapshot: planUsageSnapshot,
+        })
+        if (!policyCheck.allowed) {
+          logCapacityGuardBlock(profile, creditsDelta, policyCheck.ruleKey, policyCheck.reason)
+          return {
+            allowed: false,
+            profile: sanitizeUser(profile),
+            reason: policyCheck.reason,
+            code: "CAPACITY_THRESHOLD_EXCEEDED" as const,
+          }
+        }
+      }
+
       const updated: UserProfile = {
         ...profile,
         creditsBalance: profile.creditsBalance - creditsDelta,
@@ -725,6 +1243,24 @@ export async function consumeQuotaTransactional(params: {
       profile: sanitizeUser(profile),
       reason: `Quota de telemetria Node-RED esgotada (${profile.edgeTelemetryQuota} mensagens restantes). Recarregue via Mercado Pago.`,
       code: "QUOTA_DEPLETED",
+    }
+  }
+
+  if (creditsDelta > 0 && globalThresholdSnapshot) {
+    const policyCheck = evaluateCreditThresholdPolicy({
+      profile,
+      creditsDelta,
+      thresholds: globalThresholdSnapshot,
+      usageSnapshot: planUsageSnapshot,
+    })
+    if (!policyCheck.allowed) {
+      logCapacityGuardBlock(profile, creditsDelta, policyCheck.ruleKey, policyCheck.reason)
+      return {
+        allowed: false,
+        profile: sanitizeUser(profile),
+        reason: policyCheck.reason,
+        code: "CAPACITY_THRESHOLD_EXCEEDED",
+      }
     }
   }
 
@@ -1006,3 +1542,836 @@ export async function saveAssetPackage(
   saveLocalStore(store)
   return fullRecord
 }
+
+export async function listAssetPackages(uid: string): Promise<AssetPackageRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.aasPackages)
+      .where("uid", "==", uid)
+      .limit(50)
+      .get()
+    return snap.docs
+      .map((doc) => doc.data() as AssetPackageRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.assets)
+    .filter((asset) => asset.uid === uid)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+// =============================================================================
+// Admin Back Office Persistence & Management Operations
+// =============================================================================
+
+export async function listAllUsers(): Promise<PublicUserProfile[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.users).limit(500).get()
+    return snap.docs
+      .map((doc) => publicUser(doc.data() as UserProfile))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.users)
+    .map((user) => publicUser(user))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+export async function hasAnyAdminUser(): Promise<boolean> {
+  const users = await listAllUsers()
+  return users.some((user) => user.role === "admin")
+}
+
+export async function claimInitialAdmin(uid: string): Promise<PublicUserProfile> {
+  const alreadyHasAdmin = await hasAnyAdminUser()
+  if (alreadyHasAdmin) {
+    throw new Error("Já existe um administrador configurado nesta instância.")
+  }
+  const updated = await updateUserByAdmin(uid, { role: "admin" })
+  if (!updated) {
+    throw new Error("Usuário não encontrado.")
+  }
+  return updated
+}
+
+export async function updateUserByAdmin(
+  uid: string,
+  patch: {
+    role?: "user" | "admin"
+    status?: "active" | "suspended"
+    plan?: "unpaid" | "pay_as_you_go" | "enterprise"
+    hasPaidAccess?: boolean
+    creditsDelta?: number
+    edgeQuotaDelta?: number
+  }
+): Promise<PublicUserProfile | null> {
+  const now = new Date().toISOString()
+  const { db } = getFirebaseAdmin()
+
+  if (db) {
+    return db.runTransaction(async (tx) => {
+      const ref = db.collection(FIRESTORE_COLLECTIONS.users).doc(uid)
+      const snap = await tx.get(ref)
+      if (!snap.exists) return null
+      const current = normalizeUserRecord(snap.data() as UserProfile)
+
+      const nextCredits = Math.max(0, current.creditsBalance + (patch.creditsDelta ?? 0))
+      const nextEdge = Math.max(0, current.edgeTelemetryQuota + (patch.edgeQuotaDelta ?? 0))
+      const nextPlan = patch.plan ?? current.plan
+      const nextPaidAccess =
+        typeof patch.hasPaidAccess === "boolean"
+          ? patch.hasPaidAccess
+          : nextPlan !== "unpaid"
+            ? true
+            : current.hasPaidAccess
+
+      const updated: UserProfile = {
+        ...current,
+        role: patch.role ?? current.role,
+        status: patch.status ?? current.status,
+        plan: nextPlan,
+        hasPaidAccess: nextPaidAccess,
+        creditsBalance: nextCredits,
+        edgeTelemetryQuota: nextEdge,
+        updatedAt: now,
+      }
+
+      tx.update(ref, {
+        role: updated.role,
+        status: updated.status,
+        plan: updated.plan,
+        hasPaidAccess: updated.hasPaidAccess,
+        creditsBalance: updated.creditsBalance,
+        edgeTelemetryQuota: updated.edgeTelemetryQuota,
+        updatedAt: now,
+      })
+
+      return publicUser(updated)
+    })
+  }
+
+  const store = loadLocalStore()
+  const existing = store.users[uid]
+  if (!existing) return null
+
+  const current = normalizeUserRecord(existing)
+  const nextPlan = patch.plan ?? current.plan
+  const nextPaidAccess =
+    typeof patch.hasPaidAccess === "boolean"
+      ? patch.hasPaidAccess
+      : nextPlan !== "unpaid"
+        ? true
+        : current.hasPaidAccess
+
+  const updated: UserProfile = {
+    ...current,
+    role: patch.role ?? current.role,
+    status: patch.status ?? current.status,
+    plan: nextPlan,
+    hasPaidAccess: nextPaidAccess,
+    creditsBalance: Math.max(0, current.creditsBalance + (patch.creditsDelta ?? 0)),
+    edgeTelemetryQuota: Math.max(0, current.edgeTelemetryQuota + (patch.edgeQuotaDelta ?? 0)),
+    updatedAt: now,
+  }
+
+  store.users[uid] = updated
+  saveLocalStore(store)
+  return publicUser(updated)
+}
+
+export async function listAllHitlReviews(
+  statusFilter?: "pending" | "approved" | "rejected"
+): Promise<HitlReviewItem[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const base = db.collection(FIRESTORE_COLLECTIONS.hitlReviews)
+    const snap = statusFilter
+      ? await base.where("status", "==", statusFilter).limit(200).get()
+      : await base.limit(200).get()
+    return snap.docs
+      .map((doc) => doc.data() as HitlReviewItem)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.hitlQueue)
+    .filter((item) => !statusFilter || item.status === statusFilter)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+export async function resolveHitlReviewByAdmin(params: {
+  id: string
+  decision: "approved" | "rejected"
+  finalEclassId?: string
+  finalTarget?: string
+  finalUnit?: string
+  reviewedBy: string
+}): Promise<HitlReviewItem | null> {
+  const { db } = getFirebaseAdmin()
+  const now = new Date().toISOString()
+
+  if (db) {
+    const ref = db.collection(FIRESTORE_COLLECTIONS.hitlReviews).doc(params.id)
+    const snap = await ref.get()
+    if (!snap.exists) return null
+    const existing = snap.data() as HitlReviewItem
+    const updated: HitlReviewItem = {
+      ...existing,
+      status: params.decision,
+      finalEclassId: params.finalEclassId ?? existing.suggestedEclassId,
+      finalTarget: params.finalTarget ?? existing.suggestedTarget,
+      finalUnit: params.finalUnit ?? existing.suggestedUnit,
+      reviewedBy: params.reviewedBy,
+      reviewedAt: now,
+    }
+    await ref.update(updated as unknown as Record<string, unknown>)
+    return updated
+  }
+
+  const store = loadLocalStore()
+  const existing = store.hitlQueue[params.id]
+  if (!existing) return null
+  const updated: HitlReviewItem = {
+    ...existing,
+    status: params.decision,
+    finalEclassId: params.finalEclassId ?? existing.suggestedEclassId,
+    finalTarget: params.finalTarget ?? existing.suggestedTarget,
+    finalUnit: params.finalUnit ?? existing.suggestedUnit,
+    reviewedBy: params.reviewedBy,
+    reviewedAt: now,
+  }
+  store.hitlQueue[params.id] = updated
+  saveLocalStore(store)
+  return updated
+}
+
+export async function listAllPaymentTransactions(): Promise<PaymentTransactionRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.paymentTransactions).limit(200).get()
+    return snap.docs
+      .map((doc) => doc.data() as PaymentTransactionRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.payments).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+export async function approvePaymentByAdmin(
+  paymentId: string
+): Promise<{ alreadyProcessed: boolean; payment: PaymentTransactionRecord; profile: PublicUserProfile } | null> {
+  const { db } = getFirebaseAdmin()
+  let existing: PaymentTransactionRecord | undefined
+
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.paymentTransactions).doc(paymentId).get()
+    if (!snap.exists) return null
+    existing = snap.data() as PaymentTransactionRecord
+  } else {
+    const store = loadLocalStore()
+    existing = store.payments[paymentId]
+    if (!existing) return null
+  }
+
+  const approvedRecord: PaymentTransactionRecord = {
+    ...existing,
+    status: "approved",
+    processedAt: new Date().toISOString(),
+  }
+  const allocation = await allocateCreditsIdempotent(approvedRecord)
+  return {
+    alreadyProcessed: allocation.alreadyProcessed,
+    payment: approvedRecord,
+    profile: publicUser(allocation.profile),
+  }
+}
+
+export async function listAllUsageEvents(limitCount = 300): Promise<UsageEventRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    try {
+      const snap = await db
+        .collection(FIRESTORE_COLLECTIONS.usageEvents)
+        .orderBy("createdAt", "desc")
+        .limit(limitCount)
+        .get()
+      return snap.docs.map((doc) => doc.data() as UsageEventRecord)
+    } catch {
+      const snap = await db.collection(FIRESTORE_COLLECTIONS.usageEvents).limit(limitCount).get()
+      return snap.docs
+        .map((doc) => doc.data() as UsageEventRecord)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    }
+  }
+  const store = loadLocalStore()
+  return [...(store.usageEvents ?? [])]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, limitCount)
+}
+
+export async function listAllBudgetAlerts(limitCount = 150): Promise<BudgetAlertRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.budgetAlerts).limit(limitCount).get()
+    return snap.docs
+      .map((doc) => doc.data() as BudgetAlertRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.budgetAlerts ?? {})
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, limitCount)
+}
+
+export async function listAllAssetPackages(limitCount = 100): Promise<AssetPackageRecord[]> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.aasPackages).limit(limitCount).get()
+    return snap.docs
+      .map((doc) => doc.data() as AssetPackageRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+  const store = loadLocalStore()
+  return Object.values(store.assets)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, limitCount)
+}
+
+// =============================================================================
+// Admin Audit Log Persistence & Paginated Queries
+// =============================================================================
+
+export async function recordAdminAuditLog(
+  entry: Omit<AdminAuditLogRecord, "id" | "createdAt">
+): Promise<AdminAuditLogRecord> {
+  const record: AdminAuditLogRecord = {
+    ...entry,
+    id: `audit_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
+    createdAt: new Date().toISOString(),
+  }
+
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db.collection(FIRESTORE_COLLECTIONS.auditLogs).doc(record.id).set(record)
+    return record
+  }
+
+  const store = loadLocalStore()
+  store.auditLogs = [record, ...(store.auditLogs ?? [])].slice(0, 1000)
+  saveLocalStore(store)
+  return record
+}
+
+export async function listAdminAuditLogs(options?: {
+  page?: number
+  pageSize?: number
+  action?: AdminAuditActionType | "all"
+  severity?: "critical" | "warning" | "info" | "all"
+  search?: string
+}): Promise<{
+  items: AdminAuditLogRecord[]
+  total: number
+  totalAll: number
+  page: number
+  pageSize: number
+  totalPages: number
+  countsByAction: Record<AdminAuditActionType, number>
+}> {
+  const safePageSize = Math.min(50, Math.max(1, Math.floor(options?.pageSize ?? 8)))
+  const requestedPage = Math.max(1, Math.floor(options?.page ?? 1))
+
+  const { db } = getFirebaseAdmin()
+  let allRecords: AdminAuditLogRecord[] = []
+
+  if (db) {
+    const snap = await db.collection(FIRESTORE_COLLECTIONS.auditLogs).limit(1000).get()
+    allRecords = snap.docs
+      .map((doc) => doc.data() as AdminAuditLogRecord)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  } else {
+    const store = loadLocalStore()
+    allRecords = [...(store.auditLogs ?? [])].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    )
+  }
+
+  const countsByAction: Record<AdminAuditActionType, number> = {
+    user_suspended: 0,
+    user_reactivated: 0,
+    admin_role_assigned: 0,
+    admin_role_revoked: 0,
+    api_key_rotated: 0,
+    plan_or_credits_updated: 0,
+    payment_approved: 0,
+    hitl_resolved: 0,
+    alert_settings_updated: 0,
+    credit_thresholds_updated: 0,
+    onboarding_validated: 0,
+  }
+
+  for (const item of allRecords) {
+    if (item.action in countsByAction) {
+      countsByAction[item.action] += 1
+    }
+  }
+
+  const actionFilter = options?.action && options.action !== "all" ? options.action : null
+  const severityFilter = options?.severity && options.severity !== "all" ? options.severity : null
+  const searchQuery = (options?.search ?? "").trim().toLowerCase()
+
+  const filtered = allRecords.filter((item) => {
+    if (actionFilter && item.action !== actionFilter) return false
+    if (severityFilter && item.severity !== severityFilter) return false
+    if (searchQuery) {
+      const haystack = [
+        item.id,
+        item.action,
+        item.actorEmail,
+        item.targetEmail ?? "",
+        item.targetLabel ?? "",
+        item.summary,
+      ]
+        .join(" ")
+        .toLowerCase()
+      if (!haystack.includes(searchQuery)) return false
+    }
+    return true
+  })
+
+  const total = filtered.length
+  const totalPages = Math.max(1, Math.ceil(total / safePageSize))
+  const page = Math.min(requestedPage, totalPages)
+  const startIndex = (page - 1) * safePageSize
+  const items = filtered.slice(startIndex, startIndex + safePageSize)
+
+  return {
+    items,
+    total,
+    totalAll: allRecords.length,
+    page,
+    pageSize: safePageSize,
+    totalPages,
+    countsByAction,
+  }
+}
+
+// =============================================================================
+// Platform-Wide Admin Alert Settings (Consumption & Infrastructure Overload)
+// =============================================================================
+
+const ALERT_SETTINGS_DOC_ID = "admin_alert_settings"
+
+function buildDefaultAdminAlertSettings(): AdminAlertSettings {
+  const envEmails = (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+  const initialEmails = envEmails.length > 0 ? envEmails : [...DEFAULT_ADMIN_EMAILS]
+
+  return {
+    enabled: true,
+    dailyCreditsCriticalLimit: 5000,
+    monthlyCreditsCriticalLimit: 50000,
+    warningPercent: 80,
+    maxAvgLatencyMs: 5000,
+    maxPendingHitlQueue: 5,
+    maxErrorRatePercent: 10,
+    notificationEmails: initialEmails,
+    notifyOnConsumptionOverload: true,
+    notifyOnLatencyDegradation: true,
+    notifyOnPipelineFailures: true,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export async function getAdminAlertSettings(): Promise<AdminAlertSettings> {
+  const defaults = buildDefaultAdminAlertSettings()
+  const { db } = getFirebaseAdmin()
+
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(ALERT_SETTINGS_DOC_ID)
+      .get()
+    if (!snap.exists) return defaults
+    return {
+      ...defaults,
+      ...(snap.data() as Partial<AdminAlertSettings>),
+    }
+  }
+
+  const store = loadLocalStore()
+  if (!store.alertSettings) return defaults
+  return {
+    ...defaults,
+    ...store.alertSettings,
+  }
+}
+
+export async function saveAdminAlertSettings(
+  input: Omit<AdminAlertSettings, "updatedAt" | "updatedBy">,
+  updatedByEmail: string
+): Promise<AdminAlertSettings> {
+  const dedupedEmails = Array.from(
+    new Set(
+      input.notificationEmails
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  ).slice(0, 10)
+
+  const record: AdminAlertSettings = {
+    enabled: Boolean(input.enabled),
+    dailyCreditsCriticalLimit: Math.min(10_000_000, Math.max(10, Math.round(input.dailyCreditsCriticalLimit))),
+    monthlyCreditsCriticalLimit: Math.min(100_000_000, Math.max(50, Math.round(input.monthlyCreditsCriticalLimit))),
+    warningPercent: Math.min(95, Math.max(50, Math.round(input.warningPercent))),
+    maxAvgLatencyMs: Math.min(60_000, Math.max(500, Math.round(input.maxAvgLatencyMs))),
+    maxPendingHitlQueue: Math.min(1000, Math.max(1, Math.round(input.maxPendingHitlQueue))),
+    maxErrorRatePercent: Math.min(100, Math.max(1, Math.round(input.maxErrorRatePercent))),
+    notificationEmails: dedupedEmails,
+    notifyOnConsumptionOverload: Boolean(input.notifyOnConsumptionOverload),
+    notifyOnLatencyDegradation: Boolean(input.notifyOnLatencyDegradation),
+    notifyOnPipelineFailures: Boolean(input.notifyOnPipelineFailures),
+    updatedBy: updatedByEmail,
+    updatedAt: new Date().toISOString(),
+  }
+
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(ALERT_SETTINGS_DOC_ID)
+      .set(record)
+    return record
+  }
+
+  const store = loadLocalStore()
+  store.alertSettings = record
+  saveLocalStore(store)
+  return record
+}
+
+// =============================================================================
+// Global Plan Credit Thresholds (Infrastructure Capacity Protection)
+// =============================================================================
+
+const CREDIT_THRESHOLDS_DOC_ID = "admin_credit_thresholds"
+
+const PLAN_LABELS: Record<SubscriptionPlanId, string> = {
+  unpaid: "Trial / Não Pago",
+  pay_as_you_go: "Pay-as-you-go",
+  enterprise: "Enterprise",
+}
+
+export function buildDefaultAdminCreditThresholds(): AdminCreditThresholdsSettings {
+  return {
+    contractedInfraMonthlyCapacity: 200_000,
+    enforcementEnabled: true,
+    plans: {
+      unpaid: {
+        plan: "unpaid",
+        label: PLAN_LABELS.unpaid,
+        dailyGlobalLimitCredits: 200,
+        monthlyGlobalLimitCredits: 1_000,
+        maxCreditsPerAccountMonth: 100,
+        maxCreditsPerRequest: 50,
+        warningPercent: 80,
+        enforceHardCap: true,
+      },
+      pay_as_you_go: {
+        plan: "pay_as_you_go",
+        label: PLAN_LABELS.pay_as_you_go,
+        dailyGlobalLimitCredits: 5_000,
+        monthlyGlobalLimitCredits: 50_000,
+        maxCreditsPerAccountMonth: 10_000,
+        maxCreditsPerRequest: 1_000,
+        warningPercent: 80,
+        enforceHardCap: true,
+      },
+      enterprise: {
+        plan: "enterprise",
+        label: PLAN_LABELS.enterprise,
+        dailyGlobalLimitCredits: 25_000,
+        monthlyGlobalLimitCredits: 140_000,
+        maxCreditsPerAccountMonth: 50_000,
+        maxCreditsPerRequest: 5_000,
+        warningPercent: 85,
+        enforceHardCap: false,
+      },
+    },
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+function mergeCreditThresholdDefaults(
+  raw?: Partial<AdminCreditThresholdsSettings> | null
+): AdminCreditThresholdsSettings {
+  const defaults = buildDefaultAdminCreditThresholds()
+  if (!raw) return defaults
+
+  const planKeys: SubscriptionPlanId[] = ["unpaid", "pay_as_you_go", "enterprise"]
+  const mergedPlans = { ...defaults.plans }
+  for (const key of planKeys) {
+    const incoming = raw.plans?.[key]
+    if (incoming) {
+      mergedPlans[key] = {
+        ...defaults.plans[key],
+        ...incoming,
+        plan: key,
+        label: PLAN_LABELS[key],
+      }
+    }
+  }
+
+  return {
+    ...defaults,
+    ...raw,
+    plans: mergedPlans,
+  }
+}
+
+export async function getAdminCreditThresholds(): Promise<AdminCreditThresholdsSettings> {
+  const { db } = getFirebaseAdmin()
+
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(CREDIT_THRESHOLDS_DOC_ID)
+      .get()
+    if (!snap.exists) return buildDefaultAdminCreditThresholds()
+    return mergeCreditThresholdDefaults(snap.data() as Partial<AdminCreditThresholdsSettings>)
+  }
+
+  const store = loadLocalStore()
+  return mergeCreditThresholdDefaults(store.creditThresholds)
+}
+
+export async function saveAdminCreditThresholds(
+  input: {
+    contractedInfraMonthlyCapacity: number
+    enforcementEnabled: boolean
+    plans: Record<
+      SubscriptionPlanId,
+      Omit<PlanCreditThresholdRule, "plan" | "label">
+    >
+  },
+  updatedByEmail: string
+): Promise<AdminCreditThresholdsSettings> {
+  const clampInt = (val: number, min: number, max: number) =>
+    Math.min(max, Math.max(min, Math.round(val)))
+
+  const buildRule = (plan: SubscriptionPlanId): PlanCreditThresholdRule => {
+    const r = input.plans[plan]
+    const daily = clampInt(r.dailyGlobalLimitCredits, 0, 100_000_000)
+    const monthly = Math.max(daily, clampInt(r.monthlyGlobalLimitCredits, 0, 1_000_000_000))
+    return {
+      plan,
+      label: PLAN_LABELS[plan],
+      dailyGlobalLimitCredits: daily,
+      monthlyGlobalLimitCredits: monthly,
+      maxCreditsPerAccountMonth: clampInt(r.maxCreditsPerAccountMonth, 0, 100_000_000),
+      maxCreditsPerRequest: clampInt(r.maxCreditsPerRequest, 1, 1_000_000),
+      warningPercent: clampInt(r.warningPercent, 50, 95),
+      enforceHardCap: Boolean(r.enforceHardCap),
+    }
+  }
+
+  const record: AdminCreditThresholdsSettings = {
+    contractedInfraMonthlyCapacity: clampInt(
+      input.contractedInfraMonthlyCapacity,
+      100,
+      1_000_000_000
+    ),
+    enforcementEnabled: Boolean(input.enforcementEnabled),
+    plans: {
+      unpaid: buildRule("unpaid"),
+      pay_as_you_go: buildRule("pay_as_you_go"),
+      enterprise: buildRule("enterprise"),
+    },
+    updatedBy: updatedByEmail,
+    updatedAt: new Date().toISOString(),
+  }
+
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(CREDIT_THRESHOLDS_DOC_ID)
+      .set(record)
+    return record
+  }
+
+  const store = loadLocalStore()
+  store.creditThresholds = record
+  saveLocalStore(store)
+  return record
+}
+
+export async function computePlanCreditConsumptionTotals(): Promise<{
+  byPlan: Record<SubscriptionPlanId, { daily: number; monthly: number }>
+  byUidMonthly: Record<string, number>
+  platformMonthlyUsed: number
+}> {
+  const [users, usageEvents] = await Promise.all([
+    listAllUsers(),
+    listAllUsageEvents(1000),
+  ])
+
+  const planByUid = new Map<string, SubscriptionPlanId>()
+  for (const u of users) {
+    planByUid.set(u.uid, u.plan)
+  }
+
+  const now = new Date()
+  const last24hCutoff = now.getTime() - 24 * 60 * 60 * 1000
+  const currentMonthPrefix = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`
+
+  const byPlan: Record<SubscriptionPlanId, { daily: number; monthly: number }> = {
+    unpaid: { daily: 0, monthly: 0 },
+    pay_as_you_go: { daily: 0, monthly: 0 },
+    enterprise: { daily: 0, monthly: 0 },
+  }
+  const byUidMonthly: Record<string, number> = {}
+  let platformMonthlyUsed = 0
+
+  for (const evt of usageEvents) {
+    const plan = planByUid.get(evt.uid) ?? "pay_as_you_go"
+    const credits = evt.creditsConsumed ?? 0
+    if (evt.createdAt.startsWith(currentMonthPrefix)) {
+      byPlan[plan].monthly += credits
+      byUidMonthly[evt.uid] = (byUidMonthly[evt.uid] ?? 0) + credits
+      platformMonthlyUsed += credits
+    }
+    const ts = Date.parse(evt.createdAt)
+    if (Number.isFinite(ts) && ts >= last24hCutoff) {
+      byPlan[plan].daily += credits
+    }
+  }
+
+  return { byPlan, byUidMonthly, platformMonthlyUsed }
+}
+
+// =============================================================================
+// Admin Onboarding Wizard State Persistence
+// =============================================================================
+
+const ONBOARDING_STATE_DOC_ID = "admin_onboarding_state"
+
+function buildDefaultAdminOnboardingState(): AdminOnboardingState {
+  return {
+    completed: false,
+    steps: {
+      firebase: { validated: false },
+      resend: { validated: false },
+      pinecone: { validated: false },
+      gemini: { validated: false },
+    },
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+function mergeOnboardingState(raw?: Partial<AdminOnboardingState> | null): AdminOnboardingState {
+  const defaults = buildDefaultAdminOnboardingState()
+  if (!raw) return defaults
+  const stepKeys: OnboardingStepId[] = ["firebase", "resend", "pinecone", "gemini"]
+  const mergedSteps = { ...defaults.steps }
+  for (const key of stepKeys) {
+    const incoming = raw.steps?.[key]
+    if (incoming) {
+      mergedSteps[key] = {
+        validated: Boolean(incoming.validated),
+        validatedAt: incoming.validatedAt,
+        validatedBy: incoming.validatedBy,
+        latencyMs: incoming.latencyMs ?? null,
+        summary: incoming.summary,
+      }
+    }
+  }
+  return {
+    completed: Boolean(raw.completed),
+    completedAt: raw.completedAt,
+    completedBy: raw.completedBy,
+    steps: mergedSteps,
+    updatedAt: raw.updatedAt || defaults.updatedAt,
+  }
+}
+
+export async function getAdminOnboardingState(): Promise<AdminOnboardingState> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    const snap = await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(ONBOARDING_STATE_DOC_ID)
+      .get()
+    if (!snap.exists) return buildDefaultAdminOnboardingState()
+    return mergeOnboardingState(snap.data() as Partial<AdminOnboardingState>)
+  }
+
+  const store = loadLocalStore()
+  return mergeOnboardingState(store.onboardingState)
+}
+
+async function persistAdminOnboardingState(state: AdminOnboardingState): Promise<AdminOnboardingState> {
+  const { db } = getFirebaseAdmin()
+  if (db) {
+    await db
+      .collection(FIRESTORE_COLLECTIONS.systemSettings)
+      .doc(ONBOARDING_STATE_DOC_ID)
+      .set(state)
+    return state
+  }
+
+  const store = loadLocalStore()
+  store.onboardingState = state
+  saveLocalStore(store)
+  return state
+}
+
+export async function saveAdminOnboardingStepValidation(params: {
+  step: OnboardingStepId
+  validated: boolean
+  validatedBy: string
+  latencyMs?: number | null
+  summary?: string
+}): Promise<AdminOnboardingState> {
+  const current = await getAdminOnboardingState()
+  const nowIso = new Date().toISOString()
+  const next: AdminOnboardingState = {
+    ...current,
+    completed: params.validated ? current.completed : false,
+    steps: {
+      ...current.steps,
+      [params.step]: {
+        validated: params.validated,
+        validatedAt: nowIso,
+        validatedBy: params.validatedBy,
+        latencyMs: params.latencyMs ?? null,
+        summary: params.summary,
+      },
+    },
+    updatedAt: nowIso,
+  }
+  return persistAdminOnboardingState(next)
+}
+
+export async function completeAdminOnboarding(completedBy: string): Promise<AdminOnboardingState> {
+  const current = await getAdminOnboardingState()
+  const nowIso = new Date().toISOString()
+  const next: AdminOnboardingState = {
+    ...current,
+    completed: true,
+    completedAt: nowIso,
+    completedBy,
+    updatedAt: nowIso,
+  }
+  return persistAdminOnboardingState(next)
+}
+
+export async function resetAdminOnboardingState(): Promise<AdminOnboardingState> {
+  const fresh = buildDefaultAdminOnboardingState()
+  return persistAdminOnboardingState(fresh)
+}
+
+
+

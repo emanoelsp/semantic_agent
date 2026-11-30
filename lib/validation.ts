@@ -44,7 +44,7 @@ export const hitlDecisionSchema = z
 
 export const authRequestSchema = z
   .object({
-    action: z.enum(["register", "login", "logout", "rotate_token"]),
+    action: z.enum(["register", "login", "logout", "rotate_token", "get_token", "claim_admin"]),
     email: z.string().trim().email().max(320).optional(),
     password: z.string().min(8).max(128).optional(),
     displayName: boundedText(120).optional(),
@@ -73,4 +73,131 @@ export const datasheetMetadataSchema = z.object({
     .max(2000),
 })
 
+export const monthlyBudgetUpdateSchema = z
+  .object({
+    limitCredits: z.number().int().min(1).max(1_000_000).nullable(),
+    warningThresholdPercent: z.number().int().min(50).max(95).optional(),
+    emailAlertsEnabled: z.boolean().optional(),
+    alertEmail: z.string().trim().email().max(320).nullable().optional(),
+    notifyAt80: z.boolean().optional(),
+    notifyAt90: z.boolean().optional(),
+  })
+  .strict()
+
+export const budgetAlertActionSchema = z.discriminatedUnion("action", [
+  z
+    .object({
+      action: z.literal("test"),
+      recipientEmail: z.string().trim().email().max(320).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("mark_read"),
+      alertId: boundedText(160),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("mark_all_read"),
+    })
+    .strict(),
+])
+
+export const notifyBudgetRequestSchema = z
+  .object({
+    monthKey: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Formato de mês inválido (use AAAA-MM).")
+      .optional(),
+    thresholdPercent: z.union([z.literal(80), z.literal(90), z.literal(100)]).optional(),
+    recipientEmail: z.string().trim().email().max(320).optional(),
+    evaluateThresholds: z.boolean().optional(),
+    isTest: z.boolean().optional(),
+  })
+  .strict()
+
+export const adminUpdateUserSchema = z
+  .object({
+    uid: boundedText(128),
+    role: z.enum(["user", "admin"]).optional(),
+    status: z.enum(["active", "suspended"]).optional(),
+    plan: z.enum(["unpaid", "pay_as_you_go", "enterprise"]).optional(),
+    hasPaidAccess: z.boolean().optional(),
+    creditsDelta: z.number().int().min(-100_000).max(1_000_000).optional(),
+    edgeQuotaDelta: z.number().int().min(-1_000_000).max(10_000_000).optional(),
+    rotateApiKey: z.boolean().optional(),
+  })
+  .strict()
+
+export const adminApprovePaymentSchema = z
+  .object({
+    paymentId: boundedText(160),
+  })
+  .strict()
+
+export const adminAlertSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    dailyCreditsCriticalLimit: z.number().int().min(10).max(10_000_000),
+    monthlyCreditsCriticalLimit: z.number().int().min(50).max(100_000_000),
+    warningPercent: z.number().int().min(50).max(95),
+    maxAvgLatencyMs: z.number().int().min(500).max(60_000),
+    maxPendingHitlQueue: z.number().int().min(1).max(1000),
+    maxErrorRatePercent: z.number().int().min(1).max(100),
+    notificationEmails: z.array(z.string().trim().email().max(254)).max(10),
+    notifyOnConsumptionOverload: z.boolean(),
+    notifyOnLatencyDegradation: z.boolean(),
+    notifyOnPipelineFailures: z.boolean(),
+  })
+  .strict()
+
+export const adminAlertSettingsActionSchema = z
+  .object({
+    action: z.enum(["send_test", "evaluate_and_notify"]),
+    recipients: z.array(z.string().trim().email().max(254)).max(10).optional(),
+  })
+  .strict()
+
+const planCreditThresholdRuleSchema = z
+  .object({
+    dailyGlobalLimitCredits: z.number().int().min(0).max(100_000_000),
+    monthlyGlobalLimitCredits: z.number().int().min(0).max(1_000_000_000),
+    maxCreditsPerAccountMonth: z.number().int().min(0).max(100_000_000),
+    maxCreditsPerRequest: z.number().int().min(1).max(1_000_000),
+    warningPercent: z.number().int().min(50).max(95),
+    enforceHardCap: z.boolean(),
+  })
+  .strict()
+  .refine(
+    (rule) =>
+      rule.monthlyGlobalLimitCredits === 0 ||
+      rule.monthlyGlobalLimitCredits >= rule.dailyGlobalLimitCredits,
+    {
+      message: "O limite global mensal deve ser 0 (ilimitado) ou maior/igual ao limite diário.",
+      path: ["monthlyGlobalLimitCredits"],
+    }
+  )
+
+export const adminCreditThresholdsSchema = z
+  .object({
+    contractedInfraMonthlyCapacity: z.number().int().min(100).max(1_000_000_000),
+    enforcementEnabled: z.boolean(),
+    plans: z
+      .object({
+        unpaid: planCreditThresholdRuleSchema,
+        pay_as_you_go: planCreditThresholdRuleSchema,
+        enterprise: planCreditThresholdRuleSchema,
+      })
+      .strict(),
+  })
+  .strict()
+
 export type SemanticMappingRequest = z.infer<typeof semanticMappingRequestSchema>
+export type MonthlyBudgetUpdateRequest = z.infer<typeof monthlyBudgetUpdateSchema>
+export type BudgetAlertActionRequest = z.infer<typeof budgetAlertActionSchema>
+export type NotifyBudgetRequest = z.infer<typeof notifyBudgetRequestSchema>
+export type AdminUpdateUserRequest = z.infer<typeof adminUpdateUserSchema>
+export type AdminAlertSettingsRequest = z.infer<typeof adminAlertSettingsSchema>
+export type AdminCreditThresholdsRequest = z.infer<typeof adminCreditThresholdsSchema>
